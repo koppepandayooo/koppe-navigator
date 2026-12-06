@@ -48,7 +48,7 @@ map.dragRotate.disable();
 map.touchZoomRotate.disableRotation();
 
 // 自前で描くもの（スタイルを切り替えても描き直せるように、データはここに持っておく）
-const overlay = { alts: fc([]), route: fc([]), walk: fc([]), gpx: fc([]), dragLine: fc([]), pois: fc([]), meAcc: fc([]) };
+const overlay = { alts: fc([]), route: fc([]), walk: fc([]), gpx: fc([]), dragLine: fc([]), pois: fc([]), backRoute: fc([]), meAcc: fc([]) };
 function setOverlay(name, data) {
   overlay[name] = data;
   map.getSource(name)?.setData(data);
@@ -70,6 +70,8 @@ function addOverlays() {
   map.addLayer({ id: 'walk', type: 'line', source: 'walk', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': isDark() ? '#7ab8ff' : '#1e6fd9', 'line-width': 5, 'line-dasharray': [0.1, 1.6] } });
   map.addLayer({ id: 'route-casing', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': isDark() ? '#12301f' : '#ffffff', 'line-width': 11 } });
   map.addLayer({ id: 'route', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': isDark() ? '#5fd690' : '#2f8f5b', 'line-width': 7 } });
+  // GPX の道順から外れたとき、元の道順に戻るまでの道（青い点線）
+  map.addLayer({ id: 'back-route', type: 'line', source: 'backRoute', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#1e88e5', 'line-width': 6, 'line-dasharray': [1.5, 1] } });
   // ルートの線をつかむための太い透明な線（指でも押しやすいように）
   map.addLayer({ id: 'route-hit', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#000', 'line-width': 28, 'line-opacity': 0.01 } });
   // ドラッグ中の引き直しの見本（点線）
@@ -1025,8 +1027,11 @@ async function planRoute(opts = {}) {
 }
 $('#btn-route').onclick = () => planRoute();
 
-// 「○○四丁目/Marumaru 4」のようなローマ字表記を取り除く
-const stripRomaji = (t) => t && t.replace(/\/[A-Za-zÀ-ɏ][A-Za-z0-9À-ɏ .'’\-]*/g, '');
+// 「○○四丁目/Marumaru 4」「○○門, Marumarumon」「○○橋（Marumaru Bridge）」のようなローマ字表記を取り除く
+const stripRomaji = (t) => t && t
+  .replace(/\/[A-Za-zÀ-ɏ][A-Za-z0-9À-ɏ .'’\-]*/g, '')
+  .replace(/([^\x00-\x7F])\s*[,，]\s*[A-Za-zÀ-ɏ][A-Za-z0-9À-ɏ .'’\-]*/g, '$1')
+  .replace(/\s*[（(]\s*[A-Za-zÀ-ɏ][A-Za-z0-9À-ɏ .'’\-]*[）)]/g, '');
 // 「20/○○街道」「○○通り/32」の道路番号を外す（読み上げで邪魔なので）
 const stripRefs = (t) => t && t.replace(/(^|[、。\s先])\d{1,3}\//g, '$1').replace(/\/\d{1,3}(?!\d)/g, '')
   .replace(/その先、?\d{1,3}です。?/g, '').replace(/、\d{1,3}です。/g, 'です。');
@@ -2345,7 +2350,8 @@ $('#btn-nav').onclick = async () => {
   // 出発地を入力したときはそのルートのまま。今いる場所がルートから離れていれば、ルートに乗るまで案内を待つ
   const startPt = current.legs[0].shape[0];
   const waitJoin = !!places.from && haversine([me.lat, me.lon], startPt) > 60;
-  Object.assign(nav, { on: true, legIdx: 0, mIdx: 0, lastIdx: 0, offCount: 0, spoken: new Set(), waitJoin, retryAt: 0, fails: 0, paused: '', prevPt: null, walking: false, offLocked: false, offSpoken: false, gapSaid: new Set() });
+  Object.assign(nav, { on: true, legIdx: 0, mIdx: 0, lastIdx: 0, offCount: 0, spoken: new Set(), waitJoin, retryAt: 0, fails: 0, paused: '', prevPt: null, walking: false, offLocked: false, offSpoken: false, gapSaid: new Set(), back: null, backBusy: false, backRetryAt: 0, lastOnIdx: 0 });
+  endBackRoute();
   $('#btn-unlock').hidden = !routeLock || !!current?.gpxFixed; // GPX の道順そのままのときは固定をやめられない
   document.body.classList.remove('walking');
   document.body.classList.add('navigating');
@@ -2370,6 +2376,7 @@ function endNav(keepVoice = false) {
   setPoiVisible(false);
   nav.walking = false;
   nav.offLocked = false;
+  endBackRoute();
   $('#nav-arrow').style.transform = '';
   $('#nav-top').hidden = $('#nav-bottom').hidden = true;
   $('#btn-unlock').hidden = true;
@@ -2412,11 +2419,19 @@ function navUpdate(p) {
     nav.prevPt = pt;
   }
   if (p.heading != null && !isNaN(p.heading) && (p.speed ?? 0) > 2) nav.heading = p.heading;
+  // ルートの上で一番先まで進んだ所（戻らない。外れて走った道が、前に通った所の近くを通っても下がらないように）
+  if (!nav.walking && near.d <= 50 && (!nav.offLocked || near.d < 35)) nav.lastOnIdx = Math.max(nav.lastOnIdx || 0, near.i);
+  // GPX の道順に戻る道を案内している間は、そちらを出す（元の道順に戻ったら false が返って、ふつうの案内を続ける）
+  if (nav.back && !nav.walking && navBackUpdate(p, pt, L, near)) return;
   // 歩いているときは再検索しない（歩きは道を外れても困らないので、目的地までの距離を出し続ける）
   if (nav.walking) { nav.offCount = 0; nav.paused = near.d > 50 ? '🚶 ルートから離れています' : ''; }
   else if (near.d > 50 && (p.acc ?? 0) < 60) {
     // ルート固定中は検索し直さない。ルートに戻る向きを案内する（下の offLocked）
-    if (routeLock) { if (++nav.offCount >= 2) nav.offLocked = true; }
+    if (routeLock) {
+      if (++nav.offCount >= 2) nav.offLocked = true;
+      // GPX の道順そのままのルートなら、今いる所から道順に戻るまでの道を探して案内する（探している間・見つからないときは矢印だけ）
+      if (nav.offLocked && current.gpxFixed && !nav.back && !nav.backBusy && navigator.onLine && Date.now() >= nav.backRetryAt) requestBackRoute(p, L, near);
+    }
     // 電波がないときは再検索しない（元のルートのまま案内を続け、電波が戻ったら再開）
     else if (!navigator.onLine) nav.paused = '📵 電波がないので再検索を止めています。元のルートで案内中';
     else if (++nav.offCount >= 3 && !nav.rerouting && Date.now() >= nav.retryAt) reroute(p);
@@ -2516,7 +2531,7 @@ function navUpdate(p) {
     arrow.style.transform = `rotate(${Math.round(bearing(pt, target) - heading)}deg)`;
     $('#nav-dist').textContent = fmtDist(near.d);
     $('#nav-text').textContent = 'ルートから外れています。矢印の方向のルートに戻ってください';
-    $('#nav-warn').textContent = '🔒 ルート固定中（検索し直しません）';
+    $('#nav-warn').textContent = current.gpxFixed && nav.backBusy ? '↩ GPX の道順に戻る道を探しています…' : '🔒 ルート固定中（検索し直しません）';
     if (!nav.offSpoken) { nav.offSpoken = true; speak('ルートから外れました。ルートに戻ってください', ['offRoute']); }
   } else {
     arrow.style.transform = '';
@@ -2524,6 +2539,106 @@ function navUpdate(p) {
   }
   // 歩くときは平らにして少し引く（周りの名前や目印が見えるように）
   map.easeTo({ center: ll(pt), bearing: heading, pitch: nav.walking ? 0 : 45, zoom: nav.walking ? 17 : 17, padding: { top: nav.walking ? innerHeight * 0.3 : innerHeight * 0.45, bottom: 90, left: 0, right: 0 }, duration: 900 });
+}
+
+// ---- GPX の道順から外れたときの「戻る道」 ----
+// 戻る先は、外れた所から 1km 先までの道順のうち今いる所に一番近い点の、さらに 150m 先（道順の進む向きに合流できるように）。
+// 道順を大きく飛ばさないように、外れた所より手前・1km より先には戻らない
+async function requestBackRoute(p, L, near) {
+  nav.backBusy = true;
+  const from = Math.min(nav.lastOnIdx || 0, L.shape.length - 1);
+  let to = from;
+  while (to < L.shape.length - 1 && L.cum[to] - L.cum[from] < 1000) to++;
+  let i = nearestOnLine([p.lat, p.lon], L.shape, from, to + 1).i;
+  const c0 = L.cum[i];
+  while (i < L.shape.length - 1 && L.cum[i] - c0 < 150) i++;
+  const target = L.shape[i];
+  const h = (bearing(L.shape[Math.max(0, i - 1)], L.shape[Math.min(i + 1, L.shape.length - 1)]) + 360) % 360;
+  const req = routeRequest([{ lat: p.lat, lon: p.lon, heading: nav.heading }, { lat: target[0], lon: target[1] }], [], {});
+  req.alternates = 0;
+  Object.assign(req.locations[1], { heading: Math.round(h), heading_tolerance: 60 }); // 道順と同じ向きで着く
+  try {
+    const res = await valhalla('/route', req);
+    if (!nav.on || !nav.offLocked) return; // 探している間に道順に戻っていた
+    const r = prepareTrip(res.trip);
+    nav.back = { L: r.legs[0], rejoin: i, lastIdx: 0, mIdx: 0, off: 0, seq: (nav.back?.seq || 0) + 1 };
+    setOverlay('backRoute', fc([lineFeature(r.shape)]));
+    speak('GPX の道順に戻る道を案内します', ['backGuide']);
+  } catch {
+    // 道が見つからない・電波がない: 矢印の案内のまま、30 秒たったらもう一度探す
+    nav.backRetryAt = Date.now() + 30000;
+  } finally {
+    nav.backBusy = false;
+  }
+}
+function endBackRoute() {
+  nav.back = null;
+  setOverlay('backRoute', fc([]));
+}
+// 戻る道の案内。まだ戻る道の途中なら true、元の道順に戻ったら false（ふつうの案内を続ける）
+function navBackUpdate(p, pt, L, near) {
+  const B = nav.back.L, M = B.maneuvers;
+  let nb = nearestOnLine(pt, B.shape, nav.back.lastIdx - 5, nav.back.lastIdx + 400);
+  if (nb.d > 40) { const w = nearestOnLine(pt, B.shape); if (w.d < nb.d) nb = w; }
+  const bAlong = B.cum[nb.i] + nb.t * ((B.cum[nb.i + 1] ?? B.cum[nb.i]) - B.cum[nb.i]);
+  const bLeft = B.cum.at(-1) - bAlong;
+  // 元の道順の上に戻った（または戻る道の終わりに着いた）→ 元の案内を再開。
+  // ただし、戻る道が前に走った所を横切っただけなら戻ったことにしない（外れた所の 100m 手前より先で、道順に乗ったときだけ）
+  const backOnAhead = near.d < 35 && L.cum[near.i] >= L.cum[Math.min(nav.lastOnIdx || 0, L.cum.length - 1)] - 100;
+  if (backOnAhead || (bLeft < 30 && nb.d < 50)) {
+    const rejoin = nav.back.rejoin;
+    endBackRoute();
+    const at = backOnAhead ? near.i : rejoin;
+    Object.assign(nav, { offLocked: false, offCount: 0, paused: '', offSpoken: false, lastIdx: at, lastOnIdx: Math.max(nav.lastOnIdx || 0, at) });
+    speak('GPX の道順に戻りました。案内を続けます', ['backResume']);
+    return false;
+  }
+  nav.back.lastIdx = nb.i;
+  // 戻る道からも外れたら、探し直す（20 秒に 1 回まで）
+  if (nb.d > 50 && (p.acc ?? 0) < 60) {
+    if (++nav.back.off >= 3 && !nav.backBusy && navigator.onLine && Date.now() >= nav.backRetryAt) {
+      nav.backRetryAt = Date.now() + 20000;
+      requestBackRoute(p, L, near);
+    }
+  } else nav.back.off = 0;
+  // 戻る道の次の曲がり角
+  while (nav.back.mIdx < M.length - 1 && M[nav.back.mIdx + 1].begin_shape_index <= nb.i) nav.back.mIdx++;
+  const next = M[Math.min(nav.back.mIdx + 1, M.length - 1)];
+  const isEnd = !next || [4, 5, 6].includes(next.type);
+  const dNext = isEnd ? bLeft : Math.max(0, B.cum[next.begin_shape_index] - bAlong);
+  const arrow = $('#nav-arrow');
+  arrow.style.transform = '';
+  arrow.textContent = isEnd ? '↩' : ICONS[next.type] || '↑';
+  $('#nav-dist').textContent = fmtDist(dNext);
+  $('#nav-text').textContent = isEnd ? '↩ この先で GPX の道順に戻ります' : `↩ ${next.instruction}`;
+  $('#nav-warn').textContent = '↩ GPX の道順に戻る道を案内中（戻ったら元の案内を続けます）';
+  if (!isEnd) {
+    const key = `back${nav.back.seq}-${nav.back.mIdx + 1}`;
+    if (dNext < 300 && dNext > 80 && !nav.spoken.has(key + 'a')) {
+      nav.spoken.add(key + 'a');
+      const m = Math.round(dNext / 50) * 50;
+      speak(`${m}メートル先、${next.verbal_transition_alert_instruction || next.instruction}`, [`d${m}`, zTurn(next.type)]);
+    }
+    if (dNext <= 60 && !nav.spoken.has(key + 'b')) {
+      nav.spoken.add(key + 'b');
+      speak(next.verbal_pre_transition_instruction || next.instruction, ['soon', zTurn(next.type)]);
+    }
+  }
+  // 残り: 戻る道 ＋ 戻った所から先の道順
+  let remain = bLeft + (L.cum.at(-1) - L.cum[nav.back.rejoin]);
+  for (let k = nav.legIdx + 1; k < current.legs.length; k++) remain += current.legs[k].cum.at(-1);
+  const remainT = remain / ((+settings.speed * 0.7) / 3.6);
+  const eta = new Date(Date.now() + remainT * 1000);
+  $('#nav-remain').innerHTML = `<b>${fmtDist(remain)}</b> ・ ${fmtTime(remainT)}<br><small>到着 ${eta.getHours()}:${String(eta.getMinutes()).padStart(2, '0')}頃</small>`;
+  // 進行方向を上に（戻る道の 30m 先を向く）
+  let k = nb.i + 1;
+  while (k < B.shape.length - 1 && B.cum[k] - bAlong < 30) k++;
+  const ahead = B.shape[Math.min(k, B.shape.length - 1)];
+  let heading = haversine(pt, ahead) > 3 ? bearing(pt, ahead) : map.getBearing();
+  if (p.speed > 2 && p.heading != null && !Number.isNaN(p.heading) && nb.d > 25) heading = p.heading;
+  meMarker?.setRotation(heading);
+  map.easeTo({ center: ll(pt), bearing: heading, pitch: 45, zoom: 17, padding: { top: innerHeight * 0.45, bottom: 90, left: 0, right: 0 }, duration: 900 });
+  return true;
 }
 
 async function reroute(p) {

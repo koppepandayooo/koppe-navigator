@@ -170,5 +170,13 @@
  "fuelGap": {
   "file": "fuelGap.mp3",
   "text": "この先しばらく、ガソリンスタンドがないのだ。給油を忘れないでほしいのだ"
+ },
+ "backGuide": {
+  "file": "backGuide.mp3",
+  "text": "GPX の道順に戻る道を案内するのだ"
+ },
+ "backResume": {
+  "file": "backResume.mp3",
+  "text": "GPX の道順に戻ったのだ。案内を続けるのだ"
  }
 }
